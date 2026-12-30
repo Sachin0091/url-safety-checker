@@ -6,6 +6,8 @@ optionally performs a live check (final redirect target, HTTPS/certificate
 validity) to produce an overall safety rating.
 """
 import argparse
+import http.client
+import ipaddress
 import re
 import socket
 import ssl
@@ -24,7 +26,14 @@ SUSPICIOUS_KEYWORDS = [
     "confirm", "signin", "webscr", "password", "suspended",
 ]
 
-IPV4_RE = re.compile(r"^(\d{1,3}\.){3}\d{1,3}$")
+
+def is_ip_host(host: str) -> bool:
+    """True for IPv4, IPv6, and forms like 2130706433 or 0x7f000001 that browsers accept."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return bool(re.fullmatch(r"(0x[0-9a-f]*|\d+)(\.(0x[0-9a-f]*|\d+)){0,3}\.?", host, re.IGNORECASE))
 
 
 def analyze(url: str) -> tuple[int, list[str]]:
@@ -41,7 +50,7 @@ def analyze(url: str) -> tuple[int, list[str]]:
         score += 2
         issues.append("Does not use HTTPS.")
 
-    if IPV4_RE.match(host):
+    if is_ip_host(host):
         score += 3
         issues.append("Host is a raw IP address instead of a domain name.")
 
@@ -58,7 +67,7 @@ def analyze(url: str) -> tuple[int, list[str]]:
         score += 2
         issues.append(f"Unusually deep subdomain nesting ({subdomain_count} levels).")
 
-    if "@" in url:
+    if "@" in parsed.netloc:
         score += 3
         issues.append("Contains '@' — text before it may be a decoy; browsers ignore it when connecting.")
 
@@ -94,13 +103,13 @@ def live_check(url: str, timeout: float = 5.0) -> list[str]:
                 notes.append(f"WARNING: redirects to a different domain ({urlparse(final_url).hostname}).")
     except urllib.error.HTTPError as e:
         notes.append(f"Reachable — HTTP {e.code}")
-    except (urllib.error.URLError, TimeoutError, socket.timeout) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         notes.append(f"Could not connect: {e.reason if hasattr(e, 'reason') else e}")
 
     if parsed.scheme == "https" or parsed.scheme == "":
         try:
             ctx = ssl.create_default_context()
-            with socket.create_connection((parsed.hostname, 443), timeout=timeout) as sock:
+            with socket.create_connection((parsed.hostname, parsed.port or 443), timeout=timeout) as sock:
                 with ctx.wrap_socket(sock, server_hostname=parsed.hostname) as ssock:
                     cert = ssock.getpeercert()
                     notes.append(f"Valid TLS certificate issued to: {dict(x[0] for x in cert['subject'])}")
@@ -126,7 +135,11 @@ def main():
     parser.add_argument("--live", action="store_true", help="Also perform a live reachability/redirect/TLS check")
     args = parser.parse_args()
 
-    score, issues = analyze(args.url)
+    try:
+        score, issues = analyze(args.url)
+    except ValueError as e:
+        print(f"Error: not a valid URL ({e})", file=sys.stderr)
+        sys.exit(1)
     print(f"Rating: {rating(score)}  (risk score: {score})\n")
 
     if issues:
